@@ -1,0 +1,13 @@
+[Unit]
+Description=Collect due CodeBurn reviews for active main sessions
+
+[Service]
+Type=oneshot
+Environment="PATH=%h/.local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/flock -n -E 0 %t/codeburn-review.lock /usr/bin/python3 -B %h/.local/share/token-efficiency-setup/skills/codeburn-review/scripts/periodic.py
+Nice=10
+UMask=0077
+MemorySwapMax=1G
+TimeoutStartSec=4min
+Restart=on-failure
+RestartSec=30s

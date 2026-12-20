@@ -266,23 +266,37 @@ def resolve(provider, session, transcript):
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode',choices=['report','hook'])
-    p.add_argument('--provider',choices=['claude','codex'],default='claude')
+    p.add_argument('mode',choices=['report','hook','check','action'],nargs='?',default='check')
+    p.add_argument('choice',nargs='?',help='Adjustment made after a periodic review')
+    p.add_argument('--provider',choices=['claude','codex','antigravity'])
     p.add_argument('--session')
     p.add_argument('--transcript')
     p.add_argument('--until',type=utc)
     p.add_argument('--json',action='store_true',help='Full exact JSON; default is a compact table')
     args=p.parse_args()
+    if not args.provider:
+        args.provider = 'codex' if args.mode in ('check','action') and os.environ.get('CODEX_THREAD_ID') else 'claude'
+    if args.mode in ('check','action') and not args.session and not args.transcript:
+        variable = {'codex':'CODEX_THREAD_ID','claude':'CLAUDE_CODE_SESSION_ID'}.get(args.provider)
+        args.session = os.environ.get(variable) if variable else None
     end=args.until or datetime.now(timezone.utc)
-    if args.mode=='report':
-        result=compare(args.provider,resolve(args.provider,args.session,args.transcript),end)
-        if not args.json:
-            key=hashlib.sha256(str(args.session or args.transcript).encode()).hexdigest()[:24]
-            root=Path.home()/'.cache/codeburn-review';root.mkdir(parents=True,exist_ok=True)
-            exact=root/(key+'.latest.json');exact.write_text(json.dumps(result))
-            print(compact(result,exact))
-            return
-    else:
+    if args.mode in ('check','action'):
+        import periodic
+        try:
+            if args.mode == 'action':
+                periodic.record_action(periodic.state_home()/'codeburn-review',args.provider,args.session or '',args.choice)
+                print('CodeBurn decision recorded for the next review.')
+                return
+            if args.until:
+                p.error('--until is for historical transcript reports')
+            state = periodic.state_home()/'codeburn-review'
+            with periodic.collector_lock(state):
+                result = periodic.check(args.provider,args.session,args.transcript,end.timestamp(),state)
+        except (OSError, ValueError) as error:
+            p.error(str(error))
+        print(json.dumps(result) if args.json else result['message'])
+        return
+    if args.mode == 'hook':
         if (Path.home()/'.config/codeburn-review/disabled').exists():
             return
         try:
@@ -292,8 +306,19 @@ def main():
                     body.get('session_id'),body.get('transcript_path')),end))
         except Exception:
             return  # Advisory hook never interrupts product work.
-    if result is not None:
-        print(json.dumps(result,separators=(',',':')))
+        if result is not None:
+            print(json.dumps(result,separators=(',',':')))
+        return
+    if args.provider == 'antigravity':
+        p.error('Use check --provider antigravity --session CONVERSATION_UUID for native CodeBurn intervals')
+    result=compare(args.provider,resolve(args.provider,args.session,args.transcript),end)
+    if not args.json:
+        key=hashlib.sha256(str(args.session or args.transcript).encode()).hexdigest()[:24]
+        root=Path.home()/'.cache/codeburn-review';root.mkdir(parents=True,exist_ok=True)
+        exact=root/(key+'.latest.json');exact.write_text(json.dumps(result))
+        print(compact(result,exact))
+        return
+    print(json.dumps(result,separators=(',',':')))
 
 
 if __name__=='__main__':

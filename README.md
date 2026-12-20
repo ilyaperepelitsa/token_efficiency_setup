@@ -2,7 +2,8 @@
 
 A language-neutral setup for using **Serena** to navigate source and **CodeBurn**
 to inspect coding-agent usage, with compact 15-minute reviews for active tasks.
-Works with Claude Code and Codex; Cursor gets the shared skill and instructions.
+Works with Claude Code and Codex; Cursor and Antigravity get the shared skill and
+instructions.
 
 This repository provides setup recipes, a portable review skill, an optional
 advisory reminder and a separately opted-in Linux CPU guard. It does not choose
@@ -16,8 +17,8 @@ claiming an improvement.
 2. Install the local review skill (Python 3.10+, macOS/Linux):
 
    ```sh
-   python3 scripts/install.py --clients claude codex cursor --dry-run
-   python3 scripts/install.py --clients claude codex cursor
+   python3 scripts/install.py --clients claude codex cursor antigravity --dry-run
+   python3 scripts/install.py --clients claude codex cursor antigravity
    ```
 
 3. Merge the short [AGENTS.md snippet](examples/AGENTS.snippet.md) into your own
@@ -57,6 +58,14 @@ The benchmark does not establish savings on other workloads.
 
 ## The review
 
+For a current session, use `codeburn-review check`. It matches the native CodeBurn
+row to the session and reuses a fresh receipt. Record a decision with
+`codeburn-review action batch --provider codex --session SESSION_UUID` and check
+its effect at the next review. See [periodic collection and Antigravity](docs/clients.md#optional-periodic-codeburn-collection-on-linux)
+for the optional Linux timer. It is disabled unless you set it up.
+
+For transcript-only comparisons, run the applicable command.
+
 ```sh
 ~/.local/bin/codeburn-review report --provider claude --session SESSION_UUID
 ~/.local/bin/codeburn-review report --provider codex --transcript /path/to/rollout.jsonl
@@ -75,7 +84,7 @@ ctx worker-a:110k worker-b:95k
 complete=1 accepted=? cpu=?; scope=main+workers
 ```
 
-The hook's entire injected text is capped at **1,000 characters**. Default CLI
+The passive hook's entire injected text is capped at **1,000 characters**. Default `report`
 output is capped at 840. Exact JSON stays local; `--json` opts into full output.
 Routine written reviews are at most three short lines: result, action, evidence.
 Investigate further only for a concrete anomaly or a failed prior adjustment.

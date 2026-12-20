@@ -40,6 +40,22 @@ codex mcp add codeburn -- codeburn mcp
 codex mcp add serena -- serena start-mcp-server --context codex --project-from-cwd
 ```
 
+Antigravity (App, IDE and CLI) user scope: merge entries into
+`~/.gemini/config/mcp_config.json`; do not replace the file
+([MCP docs](https://antigravity.google/docs/mcp)):
+
+```json
+{
+  "mcpServers": {
+    "codeburn": {"command": "codeburn", "args": ["mcp"]},
+    "serena": {
+      "command": "serena",
+      "args": ["start-mcp-server", "--context", "ide", "--project-from-cwd"]
+    }
+  }
+}
+```
+
 The client's executable search path must include these tools. Use absolute paths
 from `command -v` in MCP config if a GUI client does not inherit your shell PATH.
 Don't register the same server twice at conflicting global/project scopes.

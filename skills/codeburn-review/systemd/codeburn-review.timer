@@ -1,0 +1,10 @@
+[Unit]
+Description=Check active sessions for a due 15-minute CodeBurn review
+
+[Timer]
+OnActiveSec=2s
+OnUnitActiveSec=1min
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target
