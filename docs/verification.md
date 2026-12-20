@@ -6,6 +6,9 @@ export as a diagnostic fixture.
 
 ## Serena
 
+For the checkout guard, run the [isolated worktree and caller checks](serena.md#verify).
+Confirm that a mismatched root fails before reading or editing a file.
+
 1. Confirm the client lists the MCP server and exposes the symbol tools.
 2. Activate the actual worktree, or check the project bound by startup detection.
 3. Run a symbol overview or definition lookup against a small known source file.

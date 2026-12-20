@@ -1,13 +1,19 @@
 ## Efficient source navigation and usage reviews
 
-- Before broad source reads for symbols, definitions or callers, use Serena's
-  scoped overview/lookup/reference tools on the actual worktree. Verify one real
-  relevant call per context. Parents include this rule explicitly in relevant
-  worker briefs; workers verify their own access. If unavailable, report once and
-  continue with targeted search and bounded reads. No mandatory index rebuild.
-- Use native tools for known ranges, strings, logs, fixtures and configuration.
-  Expand reads for concrete dependencies; whole-file reads require a whole-file
-  need. Zero symbol references does not prove no callers if indexing is incomplete.
+- Use Serena first for source navigation. Verify the physical worktree independently
+  and confirm the root returned by activation. With the guarded launcher, pass that
+  same absolute `checkout` to every project tool. Respect pinned projects. Never
+  switch a shared server. Workers check their own connections. If isolation is
+  uncertain or tooling fails, report once and use bounded native reads or searches.
+- Use a shallow file overview only for unfamiliar structure. Scope `find_symbol`
+  to the exact file. Check metadata, kind, signature and range before large bodies.
+  Reuse the full returned `/name_path` with each `[i]` for bodies and references.
+  Cover relevant overloads. Use `compact=true` when available and expand relevant
+  hits. Refresh identities after edits, checkout, revision, index or LSP changes.
+- Distinguish missing or ambiguous symbols, truncation, unsupported constructs and
+  tool errors. Refine failed requests. Empty or partial results never prove absence.
+  Cross-check callers with scoped searches for aliases, templates, macros, registrations,
+  generated dispatch and indirect uses. Verify hits and identify coverage gaps.
 - During active tasks, the main session follows `codeburn-review` every 15 minutes.
   Use the supplied compact report without rescanning. Compare adjacent windows
   against comparable accepted work and CPU evidence; missing data is unmeasured.

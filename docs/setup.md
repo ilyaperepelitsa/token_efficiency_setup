@@ -1,7 +1,8 @@
 # Serena and CodeBurn
 
 Use Node.js 22.15+ for CodeBurn 0.9.28. Use Python 3.10+ for this repository's
-standard-library-only scripts. Serena manages its own Python requirements through
+core review and installer scripts. The optional [checkout guard](serena.md) runs
+in Serena's Python environment. Serena manages its Python requirements through
 `uv`; language-server prerequisites depend on your language and are deliberately
 outside this language-neutral guide.
 
@@ -25,6 +26,10 @@ MCP **stdio servers start automatically as child processes of the coding client*
 They do not require a Docker container, boot service, or separately running web
 dashboard. If you instead choose HTTP transport, starting and securing that server
 becomes a separate responsibility. This setup uses stdio.
+
+The examples below start the upstream executable. For concurrent checkouts,
+[use the guarded entry point](serena.md) with the same client-specific arguments
+and verify the required checkout parameter.
 
 Claude Code user scope:
 

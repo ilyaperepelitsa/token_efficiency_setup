@@ -13,7 +13,8 @@ claiming an improvement.
 
 ## Start here
 
-1. Follow [Serena and CodeBurn installation](docs/setup.md).
+1. Follow [Serena and CodeBurn installation](docs/setup.md). For concurrent
+   worktrees configure the [checkout-aware Serena launcher](docs/serena.md).
 2. Install the local review skill (Python 3.10+, macOS/Linux):
 
    ```sh
