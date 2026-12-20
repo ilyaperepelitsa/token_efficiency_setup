@@ -1,5 +1,9 @@
 ## CPU reservations and useful execution — only after installing CPU enforcement
 
+- Use the cpu-utilization skill at batch planning and resumption. Identify the
+  critical path, launch independent required work alongside it and prepare its
+  successor before waiting. Check elapsed time and equivalent coverage at the gate.
+
 - Lead with project work and results. Run ordinary shell commands and let the
   hook add the admission wrapper. Mention resource details when they explain
   a refusal, actionable idle capacity or a due review.
@@ -23,6 +27,9 @@
   at completions and each 15-minute active main review. Sleeping services, host CPU,
   checkpoint counts and incomplete accounting do not establish useful utilization.
   One owner can feed multiple processes; no agent-per-core requirement.
+  Verify the allocation result against the full active reservation and the actual
+  workload receipts. After a shortfall, verify the refill in the next window.
+  Keep constrained CPU-seconds in the denominator.
 - Refill independent required work when capacity frees. Otherwise record the exact
   dependency/lock/admission/timing/permission constraint, owner and next action in
   the current lane brief. Resolve due reviews with `cpu-enforce review --project

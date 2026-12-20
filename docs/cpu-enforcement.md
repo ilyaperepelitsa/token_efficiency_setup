@@ -8,6 +8,10 @@ It is not a macOS/Windows CPU scheduler or a general agent coordinator.
 
 ## Install explicitly
 
+For planning, copy the [cpu-utilization skill](../skills/cpu-utilization/SKILL.md)
+and its containing directory into your client's skills directory. Include the
+planning rule from `examples/CPU-AGENTS.snippet.md` in the lead's instructions.
+
 1. Make a private copy of [CPU.md](../examples/CPU.md) and
    [the configuration example](../examples/cpu-config.json). Every value is
    synthetic: replace the total, system reserve, budget, exact CPU IDs, worktree
@@ -68,6 +72,76 @@ Workers do not run separate reviews. Idle sessions are not woken. Long tool call
 defer model feedback. `cpu-enforce audit` is compact; `audit --json` exposes exact
 owned-service/scope accounting. Short/exited jobs can be missing; CPU time is not
 accepted work, and allocated CPUs are not the same as measured busy CPUs.
+
+The allocation field reports the measured duration, the full reserved capacity
+in CPU-seconds, a lower bound on CPU-seconds in admitted services and a lower
+bound on kernel idle time on those exact CPUs. The optional per-project
+`utilization_target` is a fraction above zero through one and defaults to one.
+An allocation is **met** when owned time proves the target, **missed** when
+observed idle time makes the target impossible, and **unproven** between
+those bounds. Each result labels partial windows until it covers at least
+15 continuous active minutes. A restart of the host, reservation change or
+measurement gap starts a new window. Reviews retain their measured outcome.
+Leads can receive an early shortfall notice after a minute, rate-limited to
+once per 15 minutes in addition to existing completion events.
+While the lead has a review open, further releases within 15 minutes of a
+detailed notice identify the unit or added CPUs and prompt the next launch.
+The Stop check still verifies the most recent release.
+
+The lower bound uses matching service admissions, invocation counters and
+available terminal journal records. Foreground commands, collected units with
+missing journal or admission evidence, and units running before enrollment
+may contribute uncredited work. Reads of kernel idle counters provide the
+independent upper bound even then. Check workload receipts for useful progress.
+The JSON report identifies the eight largest observed service contributions by
+unit and invocation so the lead can find the corresponding workload receipts.
+The local `allocation-proof.json` keeps up to eight disjoint closed periods per
+project, including partial periods ended by a reservation change. Releasing a
+reservation preserves the preceding measured result.
+
+Projects can opt into per-lane review validation by adding `refill_review`
+to their project entry in the CPU enforcement JSON config. Set `brief` to the
+absolute path of the existing lead lane brief and `lanes` to the list of lane
+names the lead must account for. Replace the current block at each review:
+
+````markdown
+```cpu-refill-review
+{
+  "build": {"state": "started", "unit": "example-build.service", "invocation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "timing": {"state": "blocked", "dependency": "required quiet sibling is busy", "owner": "timing lead", "next": "run the original probe when the sibling drains", "evidence": "current timing preflight"}
+}
+```
+````
+
+Use `running` for an already-started service that is still active. The hook
+matches both states against the recorded admission, systemd invocation, payload
+start timestamp and current CPU reservation. `started` requires a start after the
+review opened. Enable this policy at a drained boundary so the next service
+admissions are recorded. Ready lanes must start work or document a specific
+constraint. The hook verifies lane coverage and service evidence. The lead
+checks the cited blocker against the plan, live work and resource limits.
+The latest review receipt keeps the validated launch records and the submitted
+blocker dispositions together, so later brief edits do not change its evidence.
+For a collected service, the hook can use systemd's journal start announcement
+for the exact invocation. Its timestamp can lag the payload start, so keep it
+distinct from the main-process timestamp in latency measurements.
+
+On Linux systems with `python3-dbus` and `python3-gi` installed for the guardian's
+Python, the guardian subscribes to systemd user-unit state changes. A registered
+service reaching a terminal state after its payload starts opens a refill review
+at the lead's next tool or Stop boundary, ahead of the periodic review. Adding
+usable CPUs to an active reservation also wakes the review. Existing project
+completion watchers can still track project-specific receipts. When the lead is
+waiting for any eligible lane, use `cpu-enforce wait-refill --project NAME` as
+the lead's pending tool call. It returns one small JSON object on a new capacity
+event or after 15 minutes. Run the review and rearm the wait while lanes are
+active. A capacity event reports that a slot may have freed up. Check queued
+starts, restarts, quiet siblings and memory before choosing the next job.
+For an incremental rollout, `"refill_events": true` enables the notifications
+while the lead identifies the existing brief and lane roster for `refill_review`.
+Set the project's `review_owner` to the execution lead's session ID to scope
+reminders, Stop enforcement and hook-mediated submissions to that lead. Update
+the ID on handoff. Other sessions still use the normal CPU admission rules.
 
 Use the installed `cpu-reservations.py` with `--file /path/to/CPU.md status`, or
 `--project NAME active|inactive|borrow|release`. Loans need `--cpus N,M` and releases

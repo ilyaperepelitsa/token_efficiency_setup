@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import threading
 import time
 
 import cpu_enforcement as guard
@@ -126,8 +128,113 @@ def scope_live(row):
     except OSError: return True
 
 
+def capacity_changed(cfg, path, properties, recent):
+    if properties.get('ActiveState') not in {'inactive', 'failed'}:
+        return
+    prefix = '/org/freedesktop/systemd1/unit/'
+    if not path.startswith(prefix):
+        return
+    unit = re.sub(r'_([0-9a-f]{2})', lambda part: chr(int(part[1], 16)), path[len(prefix):])
+    if not re.fullmatch(r'[a-zA-Z0-9_.@:-]+\.service', unit):
+        return
+    try:
+        admission = json.loads((cfg['runtime']/'service-admissions'/(unit+'.json')).read_text())
+    except (OSError, ValueError):
+        return
+    project = admission['project']
+    invocation = admission['invocation']
+    if not guard.refill_events_enabled(cfg['projects'].get(project, {})) or invocation in recent:
+        return
+    observed = time.monotonic()
+    observed_wall = time.time()
+    info = guard.unit_info(unit)
+    if info.get('InvocationID') and info['InvocationID'] != invocation:
+        return  # A successor already owns this unit name.
+    stamp = info.get('ExecMainStartTimestampMonotonic', '')
+    if info.get('InvocationID') != invocation or not stamp.isdecimal() or int(stamp) <= 0:
+        stamp = guard.journal_start(unit, invocation)
+    if not stamp.isdecimal() or not 0 < int(stamp)/1e6 <= observed:
+        return  # A later ExecCondition may have refused before the payload.
+    guard.atomic(cfg['runtime']/(project+'.capacity.json'),
+                 {'unit':unit, 'invocation':invocation, 'cpus':admission['cpus'],
+                  'monotonic':observed, 'time':observed_wall})
+    recent[invocation] = None
+    if len(recent)>1024:
+        recent.pop(next(iter(recent)))
+
+
+def reservation_changed(cfg, prior, updated):
+    for project, settings in cfg['projects'].items():
+        if not guard.refill_events_enabled(settings):
+            continue
+        added = set(updated.get(project, {}).get('usable', ())) - set(prior.get(project, {}).get('usable', ()))
+        if added:
+            guard.atomic(cfg['runtime']/(project+'.capacity.json'),
+                         {'kind':'allocation', 'cpus':sorted(added),
+                          'monotonic':time.monotonic(), 'time':time.time()})
+
+
+def watch_capacity(config, ready=None):
+    try:
+        import dbus
+        from dbus.mainloop.glib import DBusGMainLoop
+        from gi.repository import Gio, GLib
+    except ImportError:
+        print('CPU capacity events require python3-dbus and python3-gi', file=sys.stderr)
+        return
+
+    recent = {}
+    while True:
+        loop = GLib.MainLoop()
+        monitor = None
+        try:
+            bus = dbus.bus.BusConnection(dbus.bus.BUS_SESSION, mainloop=DBusGMainLoop())
+            bus.call_on_disconnection(lambda _: loop.quit())
+
+            def changed(interface, properties, _invalidated, path):
+                if interface!='org.freedesktop.systemd1.Unit' or properties.get('ActiveState') not in {'inactive', 'failed'}:
+                    return
+                try:
+                    capacity_changed(guard.load_config(config), path, properties, recent)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                    print('CPU capacity event: '+str(exc), file=sys.stderr)
+
+            bus.add_signal_receiver(changed, signal_name='PropertiesChanged',
+                                    dbus_interface='org.freedesktop.DBus.Properties',
+                                    bus_name='org.freedesktop.systemd1', path_keyword='path')
+            manager = bus.get_object('org.freedesktop.systemd1','/org/freedesktop/systemd1')
+            manager.Subscribe(dbus_interface='org.freedesktop.systemd1.Manager', timeout=5)
+            cfg = guard.load_config(config)
+            table = cfg['file']
+            monitor = Gio.File.new_for_path(str(table.parent)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            prior = guard.reservations.status(table) if table.exists() else {}
+
+            def changed_table(_monitor, origin, destination, _kind):
+                nonlocal prior
+                if not any(item and item.get_path()==str(table) for item in (origin,destination)):
+                    return
+                try:
+                    updated = guard.reservations.status(table)
+                    reservation_changed(guard.load_config(config), prior, updated)
+                    prior = updated
+                except (OSError, ValueError, KeyError) as exc:
+                    print('CPU reservation change: '+str(exc), file=sys.stderr)
+
+            monitor.connect('changed', changed_table)
+            if ready is not None:
+                ready.set()
+            loop.run()
+        except (dbus.DBusException, GLib.Error, OSError, ValueError) as exc:
+            print('CPU capacity subscriber: '+str(exc), file=sys.stderr)
+        finally:
+            if monitor is not None:
+                monitor.cancel()
+        time.sleep(5)
+
+
 def serve(cfg):
     directory=cfg['runtime']/'tickets';directory.mkdir(parents=True,exist_ok=True)
+    threading.Thread(target=watch_capacity,args=(cfg['config'],),daemon=True).start()
     last_sample=0
     while True:
         cfg=guard.load_config(cfg['config'])

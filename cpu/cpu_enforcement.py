@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import cpu_allocation
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = Path.home()/'.config/cpu-reservations/config.json'
@@ -51,7 +52,28 @@ def load_config(path=DEFAULT_CONFIG):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', name): raise ValueError('invalid project name')
         if not project.get('roots') or not project.get('unit_prefixes'):
             raise ValueError('project roots and unit prefixes required')
+        target = project.get('utilization_target', 1.0)
+        if type(target) not in (int,float) or not 0 < target <= 1:
+            raise ValueError('utilization_target must be a fraction above zero through one')
+        if 'review_owner' in project:
+            owner = project['review_owner']
+            if not isinstance(owner, str) or not owner.strip():
+                raise ValueError('review_owner must be the lead session ID')
+        if 'refill_review' in project:
+            review_policy = project['refill_review']
+            if not isinstance(review_policy, dict):
+                raise ValueError('refill_review must specify a brief and lane names')
+            brief, lanes = review_policy.get('brief'), review_policy.get('lanes')
+            if (not isinstance(brief, str) or not Path(brief).expanduser().is_absolute()
+                    or not isinstance(lanes, list) or not lanes
+                    or any(not isinstance(lane, str) or not lane.strip() for lane in lanes)
+                    or len(set(lanes)) != len(lanes)):
+                raise ValueError('refill_review needs an absolute brief path and distinct lane names')
     return result
+
+
+def refill_events_enabled(project):
+    return bool(project.get('refill_events') or project.get('refill_review'))
 
 
 @contextlib.contextmanager
@@ -79,7 +101,7 @@ def control(*args):
 def unit_info(unit):
     raw = control('show', unit, '-p', 'WorkingDirectory', '-p', 'ExecStart',
         '-p', 'ControlGroup', '-p', 'ActiveState', '-p', 'InvocationID',
-        '-p', 'AllowedCPUs', '-p', 'EffectiveCPUs', '-p', 'CPUUsageNSec')
+        '-p', 'AllowedCPUs', '-p', 'EffectiveCPUs', '-p', 'CPUUsageNSec', '-p', 'ExecMainStartTimestampMonotonic')
     return dict(line.split('=',1) for line in raw.splitlines() if '=' in line)
 
 
@@ -87,7 +109,7 @@ def unit_infos(units):
     if not units: return {}
     raw=control('show',*units,'-p','Id','-p','WorkingDirectory','-p','ExecStart',
         '-p','ControlGroup','-p','ActiveState','-p','InvocationID','-p','AllowedCPUs',
-        '-p','EffectiveCPUs','-p','CPUUsageNSec')
+        '-p','EffectiveCPUs','-p','CPUUsageNSec','-p','ExecMainStartTimestampMonotonic','-p','SubState')
     result={}
     for block in raw.strip().split('\n\n'):
         info=dict(line.split('=',1) for line in block.splitlines() if '=' in line)
@@ -119,9 +141,11 @@ def identify(cfg, unit='', info=None):
         if any(unit.startswith(prefix) for prefix in p['unit_prefixes'])]
     if len(named)>1: raise ValueError('ambiguous project unit prefix')
     if named: return named[0]
-    cwd = info.get('WorkingDirectory') or info.get('cwd') or ''
+    # systemd prefixes an optional WorkingDirectory with "!". Resolving it
+    # as a relative path attributes desktop units to the invoking project.
+    cwd = (info.get('WorkingDirectory') or '').removeprefix('!') or info.get('cwd') or ''
     roots = [name for name,p in cfg['projects'].items()
-        if cwd and any(in_root(cwd,r) for r in p['roots'])]
+        if os.path.isabs(cwd) and any(in_root(cwd,r) for r in p['roots'])]
     if len(roots)>1: raise ValueError('ambiguous project worktree')
     if roots: return roots[0]
     command = info.get('ExecStart','')
@@ -186,7 +210,8 @@ def holders(cfg):
         cpus=mask(info.get('AllowedCPUs','')) or group_cpus(info.get('ControlGroup',''))
         result.append({'project':project,'unit':unit,'cpus':sorted(cpus),
             'state':info.get('ActiveState'),'group':info.get('ControlGroup'),
-            'invocation':info.get('InvocationID',''),'cpu_ns':info.get('CPUUsageNSec','')})
+            'invocation':info.get('InvocationID',''),'cpu_ns':info.get('CPUUsageNSec',''),
+            'start_us':info.get('ExecMainStartTimestampMonotonic','')})
     # Foreground shell leases are live process identities, never just lock files.
     for path in cfg['runtime'].glob('exec-*.json'):
         try:
@@ -273,6 +298,11 @@ def admit(cfg, unit):
         selected=allowed(cfg,project,effective,mask(info.get('AllowedCPUs','')))
         checked_conflicts(cfg,project,selected,exclude=unit)
         set_mask(unit,selected)
+        if refill_events_enabled(cfg['projects'][project]):
+            invocation = info.get('InvocationID', '')
+            if re.fullmatch(r'[0-9a-f]{32}', invocation):
+                atomic(cfg['runtime']/'service-admissions'/(unit+'.json'),
+                       {'project':project, 'invocation':invocation, 'cpus':sorted(selected)})
         return selected
 
 
@@ -389,15 +419,16 @@ def launch_shape(command,project,cfg):
 
 
 def compact_audit(result):
-    lines=['project | active | usable | owned service CPU/s | live']
+    lines=['project | active | usable | owned service CPU/s | live | allocation']
     for name,row in result['projects'].items():
         value=row['cpu_equivalents'];shown='?' if value is None else f'{value:.2f}'
-        lines.append(f"{name} | {str(row['active']).lower()} | {row['available']} | {shown} | {row['live']}")
+        lines.append(f"{name} | {str(row['active']).lower()} | {row['available']} | {shown} | {row['live']} | "
+                     + cpu_allocation.label(row.get('allocation')))
     lines.append('>=60s samples; exited work may be missing. CPU time is not accepted progress.')
     return '\n'.join(lines)
 
 
-def prepare_control(cfg,project,command):
+def prepare_control(cfg,project,command,session=None):
     """Resource bookkeeping only; never run arbitrary code outside the sandbox."""
     args=shlex.split(command)
     is_flags=len(args)>1 and Path(args[1]).resolve()==HERE/'cpu-reservations.py'
@@ -426,6 +457,9 @@ def prepare_control(cfg,project,command):
         return json.dumps(result,separators=(',',':')) if values.json else compact_audit(result)
     if values.project!=project or not values.constraint or not values.next or not values.evidence:
         raise ValueError('review needs own project, constraint, next action and evidence')
+    owner = cfg['projects'][project].get('review_owner')
+    if owner and owner != session:
+        raise ValueError('only the configured lead session can submit this project review')
     review(cfg,project,values.constraint,values.next,values.evidence)
     return 'CPU review recorded: '+project
 
@@ -442,7 +476,7 @@ def pre_hook(cfg, body, provider):
     try:
         launch_shape(command,project,cfg)
         if standalone_control(command):
-            output=prepare_control(cfg,project,command)
+            output=prepare_control(cfg,project,command,body.get('session_id') or body.get('thread_id'))
             updated={**original,'command':shlex.join(['/usr/bin/python3','-c','print('+repr(output)+')'])}
             result={'hookEventName':'PreToolUse','updatedInput':updated}
             if provider=='codex': result['permissionDecision']='allow'
@@ -478,7 +512,11 @@ def utilization(previous,current):
     for key,row in current['usage'].items():
         entry=result.setdefault(row['project'],{'cpu_equivalents':0.0,'complete':True})
         old=previous['usage'].get(key)
+        if old is None and not (0 < previous.get('monotonic',float('inf')) <= row.get('start',0)):
+            entry['complete']=False
+            continue
         delta=row['cpu_ns']-(old['cpu_ns'] if old else 0)
+        if delta < 0: entry['complete']=False
         if elapsed>0: entry['cpu_equivalents']+=max(0,delta)/1e9/elapsed
     for key,row in previous['usage'].items():
         if key not in current['usage']:
@@ -486,13 +524,24 @@ def utilization(previous,current):
     return result
 
 
+def bounded_usage(row, available):
+    value = row.get('cpu_equivalents')
+    if value is None or value > available + 0.01:
+        return {'cpu_equivalents':None, 'complete':False}
+    return row
+
+
 def sample(cfg):
+    began = time.monotonic()
+    generation = cpu_allocation.epoch(cfg['file'])
     live=holders(cfg); now=time.time(); usage={}
     for row in live:
         value=row.get('cpu_ns','')
-        if str(value).isdigit():
-            usage[row.get('unit','')+':'+row.get('invocation','')]={'project':row['project'],'cpu_ns':int(value)}
-    current={'time':now,'usage':usage}
+        if str(value).isdigit() and int(value)<2**64-1:
+            start = str(row.get('start_us',''))
+            usage[row.get('unit','')+':'+row.get('invocation','')]={
+                'project':row['project'],'cpu_ns':int(value),'start':int(start)/1e6 if start.isdecimal() else 0}
+    current={'time':now,'monotonic':time.monotonic(),'usage':usage}
     path=cfg['runtime']/'sample.json'
     try: previous=json.loads(path.read_text())
     except (OSError,ValueError): previous=current
@@ -510,12 +559,14 @@ def sample(cfg):
         except (OSError,ValueError,KeyError): pass
     if elapsed>=60 or not path.exists(): atomic(path,current)
     state=reservations.status(cfg['file'])
+    proofs=cpu_allocation.observe(cfg,live,state,began,generation,atomic)
     result={'time':now,'measured_at':measured_at,'seconds':window_seconds,'projects':{},'holders':live,
         'limits':'Owned service/scope CPU-time only; exited/short-lived work may be missing. Not proof of useful accepted work.'}
     for project,row in state.items():
+        measurement = bounded_usage(measured.get(project,{}), len(row['usable']))
         result['projects'][project]={'active':row['active'],'available':len(row['usable']),
-            'cpu_equivalents':measured.get(project,{}).get('cpu_equivalents'),
-            'complete':measured.get(project,{}).get('complete',False),
+            **measurement,
+            'allocation':proofs.get(project),
             'live':sum(h['project']==project for h in live)}
     atomic(cfg['runtime']/'latest.json',result)
     return result
@@ -531,8 +582,134 @@ def review(cfg, project, constraint, next_action, evidence):
     except (OSError,ValueError): due={}
     if due.get('pending') and evidence.stat().st_mtime<due['last']:
         raise ValueError('review evidence predates this checkpoint: update the current lane brief after inspecting live work')
+    launches = []
+    blocked = {}
+    if policy := cfg['projects'][project].get('refill_review'):
+        launches, blocked = verify_refill(cfg, project, policy, evidence, due)
+    release = due.get('release', {})
+    for launch in launches:
+        seconds = launch['started_monotonic'] - release.get('monotonic', float('inf'))
+        if (launch['start_evidence']=='systemd_main_start' and not launch['already_running']
+                and seconds >= 0 and set(launch['cpus']).intersection(release.get('cpus', []))):
+            launch['release_to_start_s'] = round(seconds, 3)
+    try:
+        latest = json.loads((cfg['runtime']/'latest.json').read_text())
+        proof = latest['projects'][project].get('allocation') if 0 <= time.time()-latest['time'] <= 120 else None
+    except (OSError, ValueError, KeyError):
+        proof = None
     atomic(cfg['runtime']/(project+'.review.json'),{'time':time.time(),'constraint':constraint,
-        'next':next_action,'evidence':str(evidence)})
+        'allocation_at_trigger':due.get('allocation_at_trigger'), 'allocation':proof,
+        'next':next_action,'evidence':str(evidence),'services':launches,'release':release,
+        'blocked_lanes':blocked,'review_for':due.get('last')})
+
+
+def verify_refill(cfg, project, policy, evidence, due):
+    if evidence != Path(policy['brief']).expanduser().resolve():
+        raise ValueError('use the configured lead lane brief')
+    matches = re.findall(r'^```cpu-refill-review\s*\n(.*?)^```[ \t]*$',
+                         evidence.read_text(), re.MULTILINE | re.DOTALL)
+    if len(matches) != 1:
+        raise ValueError('the lane brief needs one current cpu-refill-review block')
+    lanes = json.loads(matches[0])
+    if not isinstance(lanes, dict) or not set(policy['lanes']).issubset(lanes):
+        raise ValueError('review must account for every configured lane')
+
+    launches = {}
+    blocked = {}
+    for lane, entry in lanes.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f'{lane}: missing disposition')
+        state = entry.get('state')
+        if state == 'ready':
+            raise ValueError(f'{lane}: ready lane must launch or identify the specific constraint')
+        if state == 'blocked':
+            fields = ('dependency', 'owner', 'next', 'evidence')
+            if any(not isinstance(entry.get(key), str) or not entry[key].strip() for key in fields):
+                raise ValueError(f'{lane}: blocked lane needs dependency, owner, next action and evidence')
+            blocked[lane] = {'state':state, **{key:entry[key] for key in fields}}
+            continue
+        unit = entry.get('unit', '')
+        invocation = entry.get('invocation', '')
+        if (state not in {'started', 'running'} or not isinstance(unit, str)
+                or not re.fullmatch(r'[a-zA-Z0-9_.@:-]+\.service', unit)
+                or not any(unit.startswith(prefix) for prefix in cfg['projects'][project]['unit_prefixes'])
+                or not isinstance(invocation, str) or not re.fullmatch(r'[0-9a-f]{32}', invocation)
+                or unit in launches):
+            raise ValueError(f'{lane}: expected a distinct registered service invocation or a lane blocker')
+        launches[unit] = (lane, state, invocation)
+
+    if not launches:
+        return [], blocked
+    usable = set(reservations.status(cfg['file'])[project]['usable'])
+    infos = unit_infos(list(launches))
+    cutoff = due.get('monotonic', time.monotonic() - max(0, time.time()-due.get('last', time.time())))
+    verified = []
+    for unit, (lane, state, invocation) in launches.items():
+        info = infos.get(unit, {})
+        cpus = mask(info.get('AllowedCPUs', ''))
+        stamp = info.get('ExecMainStartTimestampMonotonic', '')
+        start_evidence = 'systemd_main_start'
+        current = info.get('InvocationID') == invocation
+        observed = (info.get('ActiveState','unknown'),info.get('SubState','unknown'))
+        if state=='running' and (not current or observed!=('active','running')):
+            detail = '/'.join(observed) if current else 'no current matching invocation'
+            raise ValueError(f'{lane}: {unit} has {detail}. Inspect its terminal receipt or current startup status, then reconcile the successor.')
+        if current and (not stamp.isdecimal() or int(stamp) <= 0):
+            raise ValueError(f'{lane}: systemd does not verify this payload start')
+        try:
+            admission = json.loads((cfg['runtime']/'service-admissions'/(unit+'.json')).read_text())
+        except FileNotFoundError:
+            admission = {}
+        admission_evidence = 'admission_receipt'
+        if (not admission and current and state=='running' and int(stamp)/1e6 < cutoff
+                and cpus and cpus <= usable):
+            # Jobs carried into the review may predate the receipt recorder.
+            # They account for an occupied lane but never qualify as a refill.
+            admission = {'project':project, 'invocation':invocation, 'cpus':cpus}
+            admission_evidence = 'existing_live_job'
+        admitted_cpus = set(admission.get('cpus', []))
+        if (admission.get('project') != project or admission.get('invocation') != invocation
+                or not admitted_cpus or not admitted_cpus <= usable or (current and cpus != admitted_cpus)):
+            raise ValueError(f'{lane}: missing or mismatched CPU admission record')
+        if not current and state == 'started':
+            stamp = journal_start(unit, invocation)
+            start_evidence = 'journal_started_event'
+        if not stamp.isdecimal() or int(stamp) <= 0:
+            raise ValueError(f'{lane}: systemd does not verify the payload start for {unit}')
+        if state=='started' and int(stamp)/1e6 < cutoff:
+            action = ('Use running for this continuing job.' if current and observed==('active','running')
+                      else 'Reconcile its terminal receipt and the next required job.')
+            raise ValueError(f'{lane}: {unit} started before this review. {action}')
+        verified.append({'lane':lane, 'unit':unit, 'invocation':invocation,
+                         'cpus':sorted(admitted_cpus), 'started_monotonic':int(stamp)/1e6,
+                         'start_evidence':start_evidence, 'already_running':state=='running',
+                         'admission_evidence':admission_evidence})
+    return verified, blocked
+
+
+def journal_start(unit, invocation):
+    """Find systemd's start announcement for one collected unit invocation."""
+    argv = ['journalctl','--user','--boot','--no-pager','--output=json','-n','8',
+            '_COMM=systemd','MESSAGE_ID=39f53479d3a045ac8e11786248231fbf',
+            'MESSAGE_ID=0e4284a0caca4bfc81c0bb6786972673',
+            'USER_UNIT='+unit,'USER_INVOCATION_ID='+invocation]
+    raw = subprocess.check_output(argv, text=True, timeout=2)
+    events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    # systemd uses its Started message ID for an ExecCondition skip as well.
+    if not events or any(event.get('UNIT_RESULT')=='exec-condition' for event in events):
+        return ''
+    return str(events[-1]['__MONOTONIC_TIMESTAMP'])
+
+
+def shortfall_due(root, project, prior, now):
+    if now-prior.get('last',now) < 60 or now-prior.get('shortfall_notice',-900) < 900:
+        return False
+    try:
+        latest=json.loads((root/'latest.json').read_text())
+        proof=latest['projects'][project].get('allocation') or {}
+        return 0 <= now-latest['time'] <= 120 and proof.get('status')=='missed'
+    except (OSError,ValueError,KeyError):
+        return False
 
 
 def feedback_hook(cfg,body):
@@ -540,6 +717,9 @@ def feedback_hook(cfg,body):
         return {}
     project=identify(cfg,info={'cwd':body.get('cwd',os.getcwd())})
     if project is None: return {}
+    owner = cfg['projects'][project].get('review_owner')
+    if owner and owner != (body.get('session_id') or body.get('thread_id')):
+        return {}
     root=cfg['runtime'];root.mkdir(parents=True,exist_ok=True)
     state=root/(project+'.feedback.json')
     with (root/(project+'.feedback.lock')).open('a') as lock:
@@ -548,28 +728,140 @@ def feedback_hook(cfg,body):
         try: prior=json.loads(state.read_text())
         except (OSError,ValueError): prior={'last':time.time(),'pending':False}
         event=body.get('hook_event_name','PostToolUse')
-        if event=='Stop':
-            if not reservations.status(cfg['file'])[project]['active']: return {}
-            if time.time()-prior['last']>=900:
-                result=sample(cfg);row=result['projects'][project];now=time.time()
-                prior={'last':now,'pending':True};atomic(state,prior)
-            try: checked=json.loads((root/(project+'.review.json')).read_text())['time']>=prior['last']
-            except (OSError,ValueError,KeyError): checked=False
-            if prior.get('pending') and not checked:
-                return {'decision':'block','reason':'CPU utilization review pending: refill admitted required work or record concrete constraint/next action using cpu-enforce review; no status-only acknowledgement.'}
-            return {}
+        strict = cfg['projects'][project].get('refill_review')
+        guidance = ('Update the cpu-refill-review JSON block in the configured lane brief. '
+                    'Use started/running with unit and invocation, or blocked with dependency, owner, next and evidence.' if strict else
+                    'Refill admitted required work or record the concrete constraint and next action in the lane brief.')
         now=time.time()
-        if not state.exists():
-            sample(cfg);atomic(state,prior);return {}
-        if now-prior['last']<900: return {}
-        result=sample(cfg);row=result['projects'][project]
-        if not row['active']: return {}
-        atomic(state,{'last':now,'pending':True})
+        release = {}
+        if refill_events_enabled(cfg['projects'][project]):
+            try: release=json.loads((root/(project+'.capacity.json')).read_text())
+            except (OSError,ValueError): pass
+        released = (release.get('time',0)>prior.get('seen_capacity',0)
+                    and 0 <= now-release.get('time',0) <= 900)
+        planning = ''
+        if (owner and event=='PostToolUse' and prior.get('planning_owner')!=owner
+                and reservations.status(cfg['file'])[project]['active']):
+            planning = ('Use cpu-utilization. Start the critical path, check for independent stages inside a launcher, '
+                        'and prepare the next admitted launch before waiting. ')
+            prior['planning_owner'] = owner
+        prompt = {'hookSpecificOutput':{'hookEventName':event,'additionalContext':planning}} if planning else {}
+        if event!='Stop' and not released and not state.exists():
+            sample(cfg);atomic(state,prior);return prompt
+        if planning: atomic(state,prior)
+        since_review = now-prior['last']
+        shortfall = (owner and event=='PostToolUse' and not released
+                     and shortfall_due(root,project,prior,now))
+        if not released and not shortfall and since_review<900 and event!='Stop': return prompt
+        try:
+            review_row = json.loads((root/(project+'.review.json')).read_text())
+            checked = (review_row['time']>=prior['last']
+                       and review_row.get('review_for',prior['last'])==prior['last'])
+        except (OSError,ValueError,KeyError): checked=False
+        pending = prior.get('pending') and not checked
+        brief_release = (released and pending and not planning
+                         and 0 <= now-prior.get('last_detailed_notice',0) < 900)
+        row = None
+        if released or shortfall or since_review>=900:
+            if not reservations.status(cfg['file'])[project]['active']: return {}
+            if released:
+                prior['seen_capacity'] = release['time']
+            if released or shortfall or not pending:
+                row=sample(cfg)['projects'][project]
+                if not pending or (prior.get('allocation_at_trigger') or {}).get('status')!='missed':
+                    prior['allocation_at_trigger'] = row.get('allocation')
+            if shortfall:
+                if (row.get('allocation') or {}).get('status')!='missed':
+                    return prompt
+                prior['shortfall_notice'] = now
+            if released or not pending:
+                # A successor may already have started between the release and
+                # this hook. Its actual start time still qualifies.
+                opened=release['monotonic'] if released else time.monotonic()
+                if pending:
+                    opened=min(opened,prior.get('monotonic',opened))
+                prior.update(last=now, pending=True,
+                             monotonic=opened,
+                             release=release if released else {})
+                pending=True
+            if row is not None:
+                if event!='Stop' and not brief_release:
+                    prior['last_detailed_notice'] = now
+                atomic(state,prior)
+        if event=='Stop':
+            if pending and reservations.status(cfg['file'])[project]['active']:
+                return {'decision':'block','reason':'CPU utilization review pending. '+guidance+' Submit with cpu-enforce review.'}
+            return {}
+        if row is None: return prompt
+        if brief_release:
+            cpus = ','.join(map(str,release.get('cpus',[])))
+            where = f' (CPU {cpus})' if cpus else ''
+            change = (f'Reservation grew{where}.' if release.get('kind')=='allocation'
+                      else f"{release['unit']} ended{where}.")
+            message = change+' Launch any ready independent successor on available cores, then update the open review.'
+            return {'hookSpecificOutput':{'hookEventName':event,'additionalContext':message}}
         value=row['cpu_equivalents']; shown='?' if value is None else f'{value:.2f}'
-        text=(f"CPU review due: owned service CPU={shown}/{row['available']} logical CPUs; incomplete accounting, sleeping waiters=0. "
-            'Verify ready work/constraints and prior fix. Refill or record constraint+next action in lane brief; '
+        trigger = 'Measured allocation shortfall. ' if shortfall else 'CPU review due. '
+        if released:
+            trigger = ('CPU reservation added usable CPUs. ' if release.get('kind')=='allocation'
+                       else f"CPU capacity released by {release['unit']}. ")
+        text=(planning+trigger+f"Owned service CPU={shown}/{row['available']} logical CPUs (short jobs may be missing). "
+            +'Allocation '+cpu_allocation.label(row.get('allocation'))+'. '
+            +'Launch ready required work first. Check what can overlap the critical path, including independent stages inside a launcher. '
+            +guidance+' '
             'ack via cpu-enforce review --project '+project+' --constraint CODE --next ACTION --evidence FILE. No CPU.md log.')
         return {'hookSpecificOutput':{'hookEventName':event,'additionalContext':text}}
+
+
+def wait_refill(cfg, project, seconds):
+    if not refill_events_enabled(cfg['projects'].get(project, {})):
+        raise ValueError('capacity events are not configured for this project')
+    if not 1 <= seconds <= 900:
+        raise ValueError('wait must be between 1 and 900 seconds')
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError as exc:
+        raise ValueError('wait-refill requires python3-gi') from exc
+    root = cfg['runtime']
+    root.mkdir(parents=True, exist_ok=True)
+    path = root/(project+'.capacity.json')
+    state = root/(project+'.feedback.json')
+    loop = GLib.MainLoop()
+    monitor = Gio.File.new_for_path(str(root)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+    reason = {'event':'review_due','project':project}
+
+    def inspect():
+        try: prior = json.loads(state.read_text())
+        except (OSError, ValueError): prior = {}
+        if cfg['projects'][project].get('review_owner') and shortfall_due(root,project,prior,time.time()):
+            reason.update(event='allocation_shortfall')
+            return True
+        seen = prior.get('seen_capacity',0)
+        try: event = json.loads(path.read_text())
+        except (OSError, ValueError): return False
+        if event['time'] <= seen or not 0 <= time.time()-event['time'] <= 900:
+            return False
+        if event.get('kind')=='allocation':
+            reason.update(event='allocation_available', cpus=event['cpus'], available_monotonic=event['monotonic'])
+        else:
+            reason.update(event='capacity_released', unit=event['unit'], released_monotonic=event['monotonic'])
+        return True
+
+    def changed(_monitor, origin, destination, _kind):
+        watched = {str(path),str(root/'latest.json')}
+        if any(item and item.get_path() in watched for item in (origin, destination)) and inspect():
+            loop.quit()
+
+    def timeout():
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    monitor.connect('changed',changed)
+    if not inspect():
+        GLib.timeout_add_seconds(seconds,timeout)
+        loop.run()
+    monitor.cancel()
+    return reason
 
 
 def main():
@@ -581,6 +873,7 @@ def main():
     p=commands.add_parser('compact');p.add_argument('reference');p.add_argument('command')
     p=commands.add_parser('hook');p.add_argument('--provider',choices=['claude','codex'],required=True)
     p=commands.add_parser('audit');p.add_argument('--json',action='store_true')
+    p=commands.add_parser('wait-refill');p.add_argument('--project',required=True);p.add_argument('--seconds',type=int,default=900)
     p=commands.add_parser('review');p.add_argument('--project',required=True);p.add_argument('--constraint',required=True);p.add_argument('--next',required=True);p.add_argument('--evidence',type=Path,required=True)
     args=parser.parse_args()
     body=None
@@ -594,6 +887,7 @@ def main():
             result=sample(cfg)
             if args.json: print(json.dumps(result,separators=(',',':')))
             else: print(compact_audit(result))
+        elif args.action=='wait-refill': print(json.dumps(wait_refill(cfg,args.project,args.seconds),separators=(',', ':')))
         elif args.action=='review': review(cfg,args.project,args.constraint,args.next,args.evidence)
         elif args.action=='hook':
             if body.get('hook_event_name')=='PreToolUse':

@@ -49,6 +49,14 @@ class Enforcement(unittest.TestCase):
                         self.m.control(verb)
                 self.assertEqual(query.call_count, expected_calls)
 
+    def test_systemd_optional_workdir_is_independent_of_sampler_cwd(self):
+        worktree = self.root/'alpha'
+        worktree.mkdir(exist_ok=True)
+        with unittest.mock.patch('os.getcwd',return_value=str(worktree)):
+            self.assertIsNone(self.m.identify(self.cfg,'desktop.service',{'WorkingDirectory':'!'+str(self.root)}))
+            self.assertIsNone(self.m.identify(self.cfg,'desktop.service',{'WorkingDirectory':'relative'}))
+            self.assertEqual(self.m.identify(self.cfg,'runner.service',{'WorkingDirectory':'!'+str(self.root/'beta')}),'beta')
+
     def test_prefix_and_worktree_identification(self):
         self.assertEqual(self.m.identify(self.cfg, 'alpha-compile.service', {}), 'alpha')
         self.assertEqual(self.m.identify(self.cfg, 'random.service',
@@ -172,6 +180,14 @@ class Enforcement(unittest.TestCase):
         current['usage'] = {}
         self.assertFalse(self.m.utilization(previous,current)['alpha']['complete'])
 
+    def test_usage_does_not_charge_unknown_baselines_or_impossible_work(self):
+        previous = {'time': 60, 'usage': {}}
+        current = {'time': 120, 'usage': {'old': {'project':'alpha','cpu_ns':360_000_000_000}}}
+        self.assertEqual(self.m.utilization(previous,current)['alpha'],
+                         {'cpu_equivalents':0.0,'complete':False})
+        self.assertEqual(self.m.bounded_usage({'cpu_equivalents':11.42,'complete':True},4),
+                         {'cpu_equivalents':None,'complete':False})
+
     def test_review_requires_real_evidence_and_next_action(self):
         with self.assertRaises(ValueError): self.m.review(self.cfg, 'alpha', 'dependency', '', self.root/'missing')
         evidence=self.root/'lane.md';evidence.write_text('Blocked on integration lock; next batch queued.')
@@ -184,6 +200,61 @@ class Enforcement(unittest.TestCase):
         with patch.object(self.m,'sample') as sampler:
             self.assertEqual(self.m.feedback_hook(self.cfg,body),{})
             sampler.assert_not_called()
+
+    def test_strict_review_checks_every_lane_and_real_service_start(self):
+        brief = self.root/'lane.md'
+        self.cfg['projects']['alpha']['refill_review'] = {
+            'brief': str(brief), 'lanes': ['build', 'timing'],
+        }
+        now = self.m.time.time()
+        self.m.atomic(self.cfg['runtime']/'alpha.feedback.json', {'last': now-1, 'pending': True})
+        blocked = {'state': 'blocked', 'dependency': 'quiet sibling is busy',
+                   'owner': 'timing owner', 'next': 'run when sibling drains', 'evidence': 'timing preflight'}
+        launch = {'state': 'started', 'unit': 'alpha-build.service', 'invocation': 'a'*32}
+
+        def submit(lanes):
+            brief.write_text('```cpu-refill-review\n' + json.dumps(lanes) + '\n```\n')
+            self.m.review(self.cfg, 'alpha', 'per-lane', 'follow lane actions', brief)
+
+        with self.assertRaisesRegex(ValueError, 'every configured lane'):
+            submit({'timing': blocked})
+        with self.assertRaisesRegex(ValueError, 'ready lane'):
+            submit({'timing': blocked, 'build': {'state': 'ready'}})
+        with self.assertRaisesRegex(ValueError, 'dependency, owner'):
+            submit({'timing': {**blocked, 'owner': ''}, 'build': launch})
+        info = {'InvocationID': 'a'*32, 'ExecMainStartTimestampMonotonic': '0', 'AllowedCPUs': '0'}
+        with patch.object(self.m, 'unit_infos', return_value={'alpha-build.service': info}):
+            with self.assertRaisesRegex(ValueError, 'payload start'):
+                submit({'timing': blocked, 'build': launch})
+            info['ExecMainStartTimestampMonotonic'] = str(int(self.m.time.monotonic()*1e6))
+            with self.assertRaisesRegex(ValueError, 'admission record'):
+                submit({'timing': blocked, 'build': launch})
+            self.m.atomic(self.cfg['runtime']/'service-admissions'/'alpha-build.service.json',
+                          {'project': 'alpha', 'invocation': 'a'*32, 'cpus': [0]})
+            submit({'timing': blocked, 'build': launch})
+            receipt = json.loads((self.cfg['runtime']/'alpha.review.json').read_text())
+            info.update(ActiveState='failed',SubState='failed')
+            with self.assertRaisesRegex(ValueError,'alpha-build.service.*failed/failed.*terminal'):
+                submit({'timing':blocked,'build':{**launch,'state':'running'}})
+            self.assertEqual(receipt['blocked_lanes'], {'timing': blocked})
+            self.assertEqual(receipt['services'][0]['lane'], 'build')
+            submit({'timing': blocked, 'build': blocked, 'independent-fixture': launch})
+            receipt = json.loads((self.cfg['runtime']/'alpha.review.json').read_text())
+            self.assertEqual(receipt['services'][0]['lane'], 'independent-fixture')
+            info.update(ActiveState='active', SubState='exited')
+            with self.assertRaisesRegex(ValueError, 'active/exited'):
+                submit({'timing': blocked, 'build': {**launch, 'state': 'running'}})
+            info['SubState'] = 'running'
+            submit({'timing': blocked, 'build': {**launch, 'state': 'running'}})
+            (self.cfg['runtime']/'service-admissions'/'alpha-build.service.json').unlink()
+            with patch.object(self.m, 'time') as clock:
+                clock.time.return_value = now + 30
+                clock.monotonic.return_value = int(info['ExecMainStartTimestampMonotonic'])/1e6 + 30
+                self.m.atomic(self.cfg['runtime']/'alpha.feedback.json',
+                              {'last':now-1, 'pending':True, 'monotonic':clock.monotonic.return_value-10})
+                submit({'timing': blocked, 'build': {**launch, 'state': 'running'}})
+            receipt = json.loads((self.cfg['runtime']/'alpha.review.json').read_text())
+            self.assertEqual(receipt['services'][0]['admission_evidence'], 'existing_live_job')
 
     def test_systemd_249_queued_jobs_table_is_supported(self):
         rows=self.m.queued_jobs('829555 alpha-next.service start waiting\n737762 other.service stop running\n')
@@ -242,6 +313,138 @@ class Enforcement(unittest.TestCase):
         body={'cwd':str(self.root/'alpha'),'hook_event_name':'Stop'}
         with patch.object(self.m,'sample',return_value={'projects':{'alpha':{'active':True}}}):
             self.assertEqual(self.m.feedback_hook(self.cfg,body)['decision'],'block')
+
+    def test_side_chat_does_not_inherit_the_leads_pending_review(self):
+        self.cfg['projects']['alpha']['review_owner'] = 'lead-session'
+        self.m.atomic(self.cfg['runtime']/'alpha.feedback.json',
+                      {'last': time.time(), 'pending': True})
+        body = {'cwd': str(self.root/'alpha'), 'hook_event_name': 'Stop', 'session_id': 'side-session'}
+        self.assertEqual(self.m.feedback_hook(self.cfg, body), {})
+        self.assertEqual(self.m.feedback_hook(self.cfg, {**body,'session_id':'lead-session'})['decision'], 'block')
+
+    def test_active_lead_gets_planning_prompt_before_first_periodic_review(self):
+        self.cfg['projects']['alpha']['review_owner'] = 'lead-session'
+        body = {'cwd':str(self.root/'alpha'), 'hook_event_name':'PostToolUse', 'session_id':'lead-session'}
+        with patch.object(self.m,'sample'):
+            self.assertEqual(self.m.feedback_hook(self.cfg,{**body,'session_id':'side-chat'}), {})
+            first = self.m.feedback_hook(self.cfg,body)
+            self.assertIn('cpu-utilization',first['hookSpecificOutput']['additionalContext'])
+            self.assertIn('independent stages inside a launcher',first['hookSpecificOutput']['additionalContext'])
+            self.assertEqual(self.m.feedback_hook(self.cfg,body), {})
+
+    def test_completion_opens_review_before_timer_once_and_uses_release_time(self):
+        self.cfg['projects']['alpha']['refill_review'] = {'brief': str(self.root/'lane.md'), 'lanes': ['build']}
+        now = time.time()
+        state = self.cfg['runtime']/'alpha.feedback.json'
+        self.m.atomic(state, {'last': now-20, 'pending': False})
+        self.m.atomic(self.cfg['runtime']/'alpha.capacity.json',
+                      {'time': now-1, 'monotonic': 15, 'unit': 'alpha-build.service'})
+        body = {'cwd': str(self.root/'alpha'), 'hook_event_name': 'PostToolUse'}
+        row = {'active': True, 'available': 2, 'cpu_equivalents': 0.5}
+        with patch.object(self.m, 'sample', return_value={'projects': {'alpha': row}}) as sample:
+            first = self.m.feedback_hook(self.cfg,body)['hookSpecificOutput']['additionalContext']
+            self.assertIn('alpha-build.service',first)
+            self.assertIn('independent stages inside a launcher',first)
+            self.assertEqual(json.loads(state.read_text())['monotonic'], 15)
+            self.assertEqual(self.m.feedback_hook(self.cfg, body), {})
+            self.assertEqual(sample.call_count, 1)
+            self.m.atomic(self.cfg['runtime']/'alpha.capacity.json',
+                          {'time': now, 'monotonic': 16, 'unit': 'alpha-second.service','cpus':[1]})
+            context = self.m.feedback_hook(self.cfg, body)['hookSpecificOutput']['additionalContext']
+            self.assertIn('alpha-second.service', context)
+            self.assertIn('CPU 1',context)
+            self.assertIn('successor',context)
+            self.assertLess(len(context),len(first)/2)
+            pending = json.loads(state.read_text())
+            self.assertEqual(pending['release']['monotonic'], 16)
+            self.assertEqual(pending['monotonic'], 15, 'keep launches since the earlier unresolved notice')
+            self.assertEqual(self.m.feedback_hook(self.cfg, body), {})
+            body['hook_event_name'] = 'Stop'
+            self.assertEqual(self.m.feedback_hook(self.cfg, body)['decision'], 'block')
+            # An earlier review may complete concurrently with the new notice.
+            self.m.atomic(self.cfg['runtime']/'alpha.review.json',
+                          {'time': now+100, 'review_for': now-20})
+            self.assertEqual(self.m.feedback_hook(self.cfg, body)['decision'], 'block')
+
+    def test_new_measured_shortfall_opens_one_early_lead_review(self):
+        now=time.time()
+        self.cfg['projects']['alpha']['review_owner']='owner'
+        state=self.cfg['runtime']/'alpha.feedback.json'
+        self.m.atomic(state,{'last':now-90,'planning_owner':'owner','pending':False})
+        proof={'status':'missed','full_window':False,'seconds':61,'capacity_cpu_s':122,
+               'owned_min_s':35,'idle_min_s':60,'target':1.0}
+        row={'active':True,'available':2,'cpu_equivalents':0.6,'allocation':proof}
+        latest={'time':now,'projects':{'alpha':row},'measured_at':now}
+        self.m.atomic(self.cfg['runtime']/'latest.json',latest)
+        body={'cwd':str(self.root/'alpha'),'session_id':'owner','hook_event_name':'PostToolUse'}
+        with patch.object(self.m,'sample',return_value=latest):
+            alert=self.m.feedback_hook(self.cfg,body)
+            self.assertIn('Measured allocation shortfall',alert['hookSpecificOutput']['additionalContext'])
+            self.assertEqual(self.m.feedback_hook(self.cfg,body),{})
+        evidence=self.root/'brief.md'
+        evidence.write_text('Next admitted batch launched.')
+        os.utime(evidence,(now+2,now+2))
+        self.m.atomic(self.cfg['runtime']/'latest.json',
+                      {'time':time.time(),'projects':{'alpha':{'allocation':{'status':'unproven'}}}})
+        self.m.review(self.cfg,'alpha','refill','verify successor',evidence)
+        receipt=json.loads((self.cfg['runtime']/'alpha.review.json').read_text())
+        self.assertEqual(receipt['allocation_at_trigger']['status'],'missed')
+        self.assertEqual(receipt['allocation']['status'],'unproven')
+
+    def test_unanswered_review_still_delivers_measured_shortfall_once(self):
+        now=time.time()
+        self.cfg['projects']['alpha']['review_owner']='owner'
+        root=self.cfg['runtime']
+        self.m.atomic(root/'alpha.feedback.json',{'last':now-950,'monotonic':12,'pending':True,
+                                                 'planning_owner':'owner'})
+        proof={'status':'missed','full_window':True,'seconds':905,'capacity_cpu_s':1810,
+               'owned_min_s':900,'idle_min_s':800,'target':1.0}
+        row={'active':True,'available':2,'cpu_equivalents':1,'allocation':proof}
+        latest={'time':now,'projects':{'alpha':row}}
+        self.m.atomic(root/'latest.json',latest)
+        body={'cwd':str(self.root/'alpha'),'session_id':'owner','hook_event_name':'PostToolUse'}
+        with patch.object(self.m,'sample',return_value=latest):
+            alert=self.m.feedback_hook(self.cfg,body)
+            self.assertIn('Measured allocation shortfall',alert['hookSpecificOutput']['additionalContext'])
+            self.assertEqual(self.m.feedback_hook(self.cfg,body),{})
+        state=json.loads((root/'alpha.feedback.json').read_text())
+        self.assertEqual(state['monotonic'],12)
+        self.assertEqual(state['last'],now-950)
+
+    def test_waiter_uses_same_shortfall_rate_limit_as_feedback(self):
+        root=self.cfg['runtime']
+        root.mkdir(exist_ok=True)
+        self.m.atomic(root/'latest.json',{'time':1000,'projects':{'alpha':{'allocation':{'status':'missed'}}}})
+        self.assertTrue(self.m.shortfall_due(root,'alpha',{'last':930},1000))
+        self.assertFalse(self.m.shortfall_due(root,'alpha',{'last':930,'shortfall_notice':999},1000))
+        self.assertFalse(self.m.shortfall_due(root,'alpha',{'last':1070},1180))
+        self.assertFalse(self.m.shortfall_due(root,'beta',{'last':930},1000))
+
+    def test_review_can_prove_a_short_collected_service_started(self):
+        unit = 'alpha-short.service'
+        invocation = 'b'*32
+        brief = self.root/'lane.md'
+        policy = {'brief': str(brief), 'lanes': ['build']}
+        brief.write_text('```cpu-refill-review\n' + json.dumps({'build': {
+            'state': 'started', 'unit': unit, 'invocation': invocation}}) + '\n```\n')
+        admissions = self.cfg['runtime']/'service-admissions'/(unit+'.json')
+        self.m.atomic(admissions, {'project': 'alpha', 'invocation': invocation, 'cpus': [0]})
+        event = json.dumps({'__MONOTONIC_TIMESTAMP': '2500000'})
+        with patch.object(self.m, 'unit_infos', return_value={}), \
+             patch.object(self.m.subprocess, 'check_output', return_value=event) as query:
+            services, _ = self.m.verify_refill(self.cfg, 'alpha', policy, brief, {'monotonic': 1})
+            service, = services
+            self.assertEqual(service['start_evidence'], 'journal_started_event')
+            self.assertEqual(service['started_monotonic'], 2.5)
+            self.assertIn('USER_INVOCATION_ID='+invocation, query.call_args.args[0])
+
+    def test_journal_started_id_does_not_prove_a_condition_skipped_payload(self):
+        output = '\n'.join(json.dumps(row) for row in [
+            {'UNIT_RESULT':'exec-condition','__MONOTONIC_TIMESTAMP':'1500000'},
+            {'__MONOTONIC_TIMESTAMP':'1600000'},
+        ])
+        with patch.object(self.m.subprocess, 'check_output', return_value=output):
+            self.assertEqual(self.m.journal_start('alpha-refused.service','b'*32), '')
 
     def test_broken_configuration_blocks_registered_root_only(self):
         self.config.write_text('broken')
